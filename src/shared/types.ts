@@ -251,6 +251,9 @@ export interface LocalAiTier {
   sizeGb: number;
   needsGb: number;
   fits: boolean;
+  // Fits only with part of the model in system memory: slower turns, never
+  // the recommendation.
+  systemMemory: boolean;
   recommended: boolean;
   installed: boolean;
 }
@@ -277,6 +280,9 @@ export interface LocalAiStatus {
   comfy: {
     installed: boolean;
     running: boolean;
+    // A ComfyUI the app did not start answers at its port, so the world
+    // paints with that one's files, not the app's checkpoint.
+    external: boolean;
     checkpoint: string;
     error: string;
   };
