@@ -387,6 +387,7 @@ export class LocalAiManager {
           "2",
         ],
         {
+          windowsHide: true,
           stdio: ["ignore", log, log],
           env: engineEnv(bin),
         },

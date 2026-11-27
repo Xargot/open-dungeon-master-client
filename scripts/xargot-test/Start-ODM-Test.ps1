@@ -21,7 +21,7 @@ $registration.viewId='tabletop'
 $original=Get-Content -LiteralPath (Join-Path $addon 'addon.json') -Raw | ConvertFrom-Json
 $view=$original.contributes.boardViews | Select-Object -First 1
 if($view.id){$registration.viewId=$view.id}
-$registration | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $config -Encoding utf8
+[IO.File]::WriteAllText($config, ($registration | ConvertTo-Json -Depth 5))
 $env:ODM_NATIVE_BOARD_DEV_CONFIG=$config
 $env:ODM_ADDON_DEV_DIRS=$addon
 $env:ODM_SERVER_DIR=$null
