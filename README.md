@@ -370,11 +370,10 @@ not part of it, so run them before opening a pull request.
 
 ### Local native board development (Windows)
 
-The desktop app can run one explicitly registered native board for a **local
-world**. This is a development bridge, not an addon installer or a bundled
-native renderer. Remote servers, browsers and other platforms keep the
-sandboxed web board. Install and trust the native program yourself before
-registering it.
+The Windows desktop app can run one explicitly registered native board. The
+registration works for the **local world** by default. This is a development
+bridge for a native program you install and trust yourself. Other platforms
+and browsers use the sandboxed web board.
 
 Create a local JSON file with the addon's manifest addonId and board view
 viewId (the id under contributes.boardViews):
@@ -400,7 +399,40 @@ npm start
 ~~~
 
 The matching addon and board view must also be installed and offered by the
-local world. The native program receives newline-delimited JSON on stdin:
+world. To use this renderer on one joined world, add a `guest` object to your
+local registration:
+
+~~~json
+"guest": {
+  "origin": "https://game.example.com",
+  "instanceId": "the-world-instance-id",
+  "addonVersion": "1.2.3"
+}
+~~~
+
+Use the world's exact HTTPS origin without a trailing slash or path. The
+instance ID is published by that endpoint's `/api/auth/providers` response.
+Use the exact addon version the world offers and that you installed locally.
+If a world moves to a new address, review the endpoint before editing your
+registration and restarting the app. A missing or invalid `guest` object
+keeps the registration local-world-only.
+
+Joined-world native boards require an active sign-in on the main app's
+bundled game screen. Build the desktop app against server source that supplies
+the offered add-on version to the native board bridge. After signing in, return
+to app Home and use the saved server's **Enter** button or continue its saved
+table there. An embedded first-login page, portal page, add-on frame or separate
+table window keeps the sandboxed web path. If the version is absent, the opt-in
+doesn't match, or the native board becomes unavailable, a web-capable view
+resumes its sandboxed renderer. A native-only view returns to the built-in
+Board. The native window closes when its page leaves, and the app checks the
+session periodically while the native board is open.
+Only opt in if your installed renderer can safely handle untrusted board
+messages from that world. The world supplies board data and the offered
+addon identity. The app starts the registered local program with its local
+settings and keeps its sign-in credentials out of the child process.
+
+The native program receives newline-delimited JSON on stdin:
 { "native": 1, "type": "init", "parentWindow": "<decimal HWND>",
 "settings": {} }, then message packets containing the same host-to-view
 board messages as the [server board bridge](https://github.com/Lebbitheplow/open-game-master/blob/main/docs/addons/extension-points.md),
@@ -426,7 +458,7 @@ without being saved; only an allowlist of ordinary Windows environment
 variables reaches the child.
 
 After changing the bridge, repeat npm run build,
-node --test tests/native-board.test.mjs tests/native-dice-overlay.test.mjs,
+node --test tests/native-board.test.mjs tests/native-guest-board.test.mjs tests/native-dice-overlay.test.mjs tests/remote-preparation.test.mjs,
 and npm run lint from this repository. The native board and dice tests run
 their Windows cases on Windows.
 

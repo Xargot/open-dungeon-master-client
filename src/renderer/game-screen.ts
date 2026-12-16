@@ -172,13 +172,13 @@ function measureTop(root: HTMLElement): void {
 
 let resizeWatcher: (() => void) | null = null;
 
-export function unmountGame(): void {
-  if (!mount) return;
-  mount.unmount();
+export function unmountGame(notifyMain = true): void {
+  if (!mount && !mountedHost) return;
+  mount?.unmount();
   mount = null;
   mountedHost = "";
   (window as { odmMountedHostId?: string }).odmMountedHostId = "";
-  window.odm.gameMounted?.("");
+  if (notifyMain) window.odm.gameMounted?.("");
   if (resizeWatcher) {
     window.removeEventListener("resize", resizeWatcher);
     resizeWatcher = null;
@@ -209,7 +209,7 @@ function shareStatus(hostId: string): ShellShareStatus {
   return { supported, ...state.tunnel, lanUrl: supported ? state.local.lanOrigin : "" };
 }
 
-function shellHostApi(hostId: string, origin: string, current: () => GameMount | null): ShellHostApi {
+function shellHostApi(hostId: string, origin: string, guestBoard: boolean, current: () => GameMount | null): ShellHostApi {
   const api: ShellHostApi = {
     platform: window.odm.platform,
     showServers: () => goHome(),
@@ -255,7 +255,7 @@ function shellHostApi(hostId: string, origin: string, current: () => GameMount |
     api.reportFacts = async () => reportAppFacts(await reportFacts(), hostId === LOCAL);
     api.saveReport = (input) => saveReport(input);
   }
-  if (hostId === LOCAL && window.odm.nativeBoard) api.nativeBoard = window.odm.nativeBoard;
+  if ((hostId === LOCAL || guestBoard) && window.odm.nativeBoard) api.nativeBoard = window.odm.nativeBoard;
   // The table screen was built (main/window.ts openTableScreen) with nothing
   // on a page to open it; the GM's TV view button is that door now.
   if (window.odm.openTableScreen) {
@@ -273,6 +273,7 @@ export async function tryOpenNative(
   path: string,
   serverVersion: string,
   validatedSession?: { origin: string; token: string },
+  nativeBoardMount?: string,
 ): Promise<boolean> {
   if (!nativeEligible(serverVersion).ok) return false;
   // The bundle and the session do not depend on each other; the bundle's
@@ -282,7 +283,9 @@ export async function tryOpenNative(
   if (!session) return false;
   const game = await loading;
   if (!game) return false;
-  unmountGame();
+  // A replacement is a single main-process mount transition. An empty
+  // notification here would revoke the new mount's just-prepared ticket.
+  unmountGame(false);
   state.screenName = "game";
   const root = el("div", "game-root");
   root.dataset.host = hostId;
@@ -290,42 +293,33 @@ export async function tryOpenNative(
   measureTop(root);
   resizeWatcher = () => measureTop(root);
   window.addEventListener("resize", resizeWatcher);
-  (window as { odmShell?: ShellHostApi }).odmShell = shellHostApi(hostId, session.origin, () => mount);
-  mount = game.mountGame(root, {
-    session,
-    path: path || "/",
-    onLeave: (url) => {
-      unmountGame();
-      leaveFor(hostId, url);
-    },
-    // Without this the page would send the player to the server's own
-    // login form, which signs in for the page alone: the app's stored
-    // session stays dead and nothing the form does is kept. Home, the
-    // world's tile signs in again the app's way (renewing silently where
-    // the app keeps the password).
-    onSessionLost: () => {
-      unmountGame();
-      showShellToast(hostId === LOCAL ? LOCAL_SESSION_LOST_NOTICE : SESSION_LOST_NOTICE);
-      goHome();
-    },
-    // The device world's home is the app's home: its own title screen
-    // would only repeat this one's menu, save slots and join boxes.
-    ...(hostId === LOCAL
-      ? {
-          onHome: () => {
-            unmountGame();
-            goHome();
-          },
-        }
-      : {}),
-  });
+  (window as { odmShell?: ShellHostApi }).odmShell = shellHostApi(hostId, session.origin, !!nativeBoardMount, () => mount);
   mountedHost = hostId;
-  // The Android bridge reads this to fetch a host document for the system
-  // viewer (docs/vtt-parity-implementation-plan.md 18.2, phase 21).
+  // The bridges use this host for document requests. Main also consumes any
+  // guest ticket before the game code can open the board.
   (window as { odmMountedHostId?: string }).odmMountedHostId = hostId;
-  // The desktop fetches a document the page asks to open (window.odm
-  // .openDocument) with this host's session.
-  window.odm.gameMounted?.(hostId);
+  window.odm.gameMounted?.(hostId, nativeBoardMount);
+  try {
+    mount = game.mountGame(root, {
+      session,
+      path: path || "/",
+      onLeave: (url) => {
+        unmountGame();
+        leaveFor(hostId, url);
+      },
+      // The shell renews expired sign-ins from Home. The server's own form
+      // would sign in only for that page and leave the stored session dead.
+      onSessionLost: () => {
+        unmountGame();
+        showShellToast(hostId === LOCAL ? LOCAL_SESSION_LOST_NOTICE : SESSION_LOST_NOTICE);
+        goHome();
+      },
+      ...(hostId === LOCAL ? { onHome: () => { unmountGame(); goHome(); } } : {}),
+    });
+  } catch (error) {
+    unmountGame();
+    throw error;
+  }
   return true;
 }
 

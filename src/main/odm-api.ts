@@ -34,8 +34,8 @@ async function errorFrom(res: Response, fallback: string): Promise<ApiError> {
   return new ApiError(body?.error || fallback, res.status);
 }
 
-export async function probeServer(origin: string): Promise<ServerProbe> {
-  const res = await api(origin, "/api/auth/providers");
+export async function probeServer(origin: string, redirect: RequestInit["redirect"] = "follow"): Promise<ServerProbe> {
+  const res = await api(origin, "/api/auth/providers", { redirect });
   const body = res.ok
     ? ((await res.json().catch(() => null)) as {
         discord?: boolean;
@@ -159,9 +159,11 @@ export async function registerAccount(
 export async function whoAmI(
   origin: string,
   token: string,
+  redirect: RequestInit["redirect"] = "follow",
 ): Promise<{ username: string; isAdmin: boolean }> {
   const res = await api(origin, "/api/auth/me", {
     headers: { authorization: `Bearer ${token}` },
+    redirect,
   });
   if (!res.ok) throw await errorFrom(res, "The sign-in did not produce a usable session.");
   const body = (await res.json().catch(() => null)) as {

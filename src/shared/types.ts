@@ -173,7 +173,7 @@ export type ConnectResult =
   | { ok: false; needsLogin: boolean; error: string };
 
 export type NativeRemotePreparation =
-  | { ok: true; session: { origin: string; token: string }; version: string }
+  | { ok: true; session: { origin: string; token: string }; version: string; nativeBoardMount?: string }
   | { ok: false; needsLogin: boolean; error: string; origin: string };
 
 // A tunnel sharing the local world at a public https address. "named" means
@@ -563,7 +563,7 @@ export interface OdmBridge {
   // The desktop's game screens say which host they show, so a document the
   // page asks to open is fetched with that host's session (doc:open). The
   // phone asks for notification permission there, on entering a world.
-  gameMounted?(hostId: string): void;
+  gameMounted?(hostId: string, nativeBoardMount?: string): void;
   // An offer only this player may answer reached a table on screen
   // (src/shared/offer-notice.ts). The shell shows one system notification
   // unless the app is in front and the card is in view; a tap sends an

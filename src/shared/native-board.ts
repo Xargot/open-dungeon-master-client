@@ -1,7 +1,8 @@
 export interface NativeRect { x: number; y: number; width: number; height: number }
 export interface NativeLayout { bounds: NativeRect; occlusions: NativeRect[]; visible: boolean; scale: number }
+export interface NativeBoardKey { addonId: string; viewId: string; addonVersion?: string }
 export interface NativeBoardApi {
-  open(key: {addonId: string; viewId: string}): Promise<{id: string} | null>;
+  open(key: NativeBoardKey): Promise<{id: string} | null>;
   send(id: string, packet: unknown): void;
   layout(id: string, layout: NativeLayout): void;
   close(id: string): Promise<void>;

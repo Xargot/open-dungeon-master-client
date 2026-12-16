@@ -18,6 +18,67 @@ function freshStore() {
 const future = new Date(Date.now() + 86_400_000).toISOString();
 const past = new Date(Date.now() - 1000).toISOString();
 
+test("a bound sign-in notices external registry changes without decrypting on repeated checks", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "odm-bound-signin-"));
+  const file = path.join(dir, "servers.json");
+  t.after(() => {
+    for (const artifact of [file, `${file}.last-good`]) if (fs.existsSync(artifact)) fs.unlinkSync(artifact);
+    fs.rmdirSync(dir);
+  });
+  let decryptions = 0;
+  const store = new ServerStore(file, {
+    ...crypt,
+    decrypt(cipher) { decryptions++; return crypt.decrypt(cipher); },
+  });
+  const signedIn = { id: "watched", origin: "https://a.example", name: "A", instanceId: "world-a", username: "player", token: "fixture", tokenExpiresAt: future };
+  store.upsert(signedIn);
+  const current = store.bindSession({ ...signedIn, hostId: signedIn.id });
+  assert.ok(current);
+  const reads = t.mock.method(fs, "readFileSync");
+  const stats = t.mock.method(fs, "statSync");
+  for (let i = 0; i < 100; i++) assert.equal(current(), true);
+  assert.equal(reads.mock.callCount(), 0);
+  assert.ok(stats.mock.callCount() <= 100);
+  assert.equal(decryptions, 1);
+
+  const external = new ServerStore(file, crypt);
+  external.touch(signedIn.id);
+  assert.equal(current(), true);
+  external.upsert({ ...signedIn, token: "rotated" });
+  assert.equal(current(), false);
+  external.upsert(signedIn);
+  assert.equal(current(), false, "a revoked binding never resumes");
+  assert.equal(decryptions, 1);
+  const atOriginalEndpoint = store.bindSession({ ...signedIn, hostId: signedIn.id });
+  assert.ok(atOriginalEndpoint?.());
+  external.rebindOrigin(signedIn.id, "https://moved.example");
+  assert.equal(atOriginalEndpoint(), false);
+  external.rebindOrigin(signedIn.id, signedIn.origin);
+  const atOriginalWorld = store.bindSession({ ...signedIn, hostId: signedIn.id });
+  assert.ok(atOriginalWorld?.());
+  external.setInstanceId(signedIn.id, "another-world");
+  assert.equal(atOriginalWorld(), false);
+});
+
+test("a bound memory-only sign-in is revoked on local logout without a registry write", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "odm-bound-memory-"));
+  const file = path.join(dir, "servers.json");
+  t.after(() => {
+    for (const artifact of [file, `${file}.last-good`]) if (fs.existsSync(artifact)) fs.unlinkSync(artifact);
+    fs.rmdirSync(dir);
+  });
+  const store = new ServerStore(file, { ...crypt, decrypt() { assert.fail("memory-only tokens need no decrypt"); } });
+  const signedIn = { id: "watched", origin: "https://a.example", name: "A", instanceId: "world-a", username: "player", token: "fixture", tokenExpiresAt: future };
+  store.setKeepSignIns(false);
+  store.upsert(signedIn);
+  const current = store.bindSession({ ...signedIn, hostId: signedIn.id });
+  assert.ok(current?.());
+  const before = fs.readFileSync(file, "utf8");
+  store.clearToken(signedIn.id);
+  assert.equal(fs.readFileSync(file, "utf8"), before);
+  assert.equal(current(), false);
+});
+
 test("the local profile secret is stored encrypted and survives token refreshes", () => {
   const { store } = freshStore();
   store.upsert({

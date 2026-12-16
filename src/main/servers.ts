@@ -148,19 +148,23 @@ export class ServerStore {
   private stamp(): string {
     try {
       const stat = fs.statSync(this.file);
-      return `${stat.ino}:${stat.size}:${stat.mtimeMs}`;
+      return `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
     } catch {
       return "";
     }
   }
 
-  // A private copy: callers change it and hand it to save().
-  private load(): RegistryFile {
+  private currentRegistry(): RegistryFile {
     const stamp = this.stamp();
     if (!this.cached || this.cached.stamp !== stamp) {
       this.cached = { stamp, registry: this.read() };
     }
-    return structuredClone(this.cached.registry);
+    return this.cached.registry;
+  }
+
+  // A private copy: callers change it and hand it to save().
+  private load(): RegistryFile {
+    return structuredClone(this.currentRegistry());
   }
 
   // A missing file is a first run. A damaged one used to read as an empty
@@ -253,6 +257,37 @@ export class ServerStore {
     if (held) return held;
     if (!server.tokenCipher) return null;
     return this.crypt.decrypt(server.tokenCipher);
+  }
+
+  // A live transport may check the same signed-in account on every packet.
+  // Verify the token once. Later checks observe the file stamp and compare
+  // the bound entry and credential storage without unsealing it again.
+  bindSession(session: { hostId: string; origin: string; instanceId: string; username: string; token: string }): (() => boolean) | null {
+    const { hostId, origin, instanceId, username, token } = session;
+    const sameAccount = (entry: StoredServer | undefined): entry is StoredServer =>
+      !!entry && entry.origin === origin && entry.instanceId === instanceId && entry.username === username;
+    let observed = this.currentRegistry();
+    const entry = observed.servers.find(server => server.id === hostId);
+    if (!sameAccount(entry) || !token || this.tokenOf(entry) !== token) return null;
+    const { tokenCipher, tokenExpiresAt } = entry;
+    const expiresAt = tokenExpiresAt ? Date.parse(tokenExpiresAt) : Infinity;
+    if (Number.isNaN(expiresAt)) return null;
+    const memoryToken = this.sessionTokens.get(hostId);
+    let valid = true;
+    return () => {
+      if (!valid) return false;
+      if (Date.now() >= expiresAt || this.sessionTokens.get(hostId) !== memoryToken) {
+        valid = false;
+        return false;
+      }
+      const latest = this.currentRegistry();
+      if (observed !== latest) {
+        observed = latest;
+        const saved = latest.servers.find(server => server.id === hostId);
+        valid = sameAccount(saved) && saved.tokenCipher === tokenCipher && saved.tokenExpiresAt === tokenExpiresAt;
+      }
+      return valid;
+    };
   }
 
   // Sealed values this run's key cannot open, each once: sealed under

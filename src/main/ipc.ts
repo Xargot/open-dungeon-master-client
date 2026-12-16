@@ -16,6 +16,7 @@ import type {
   ShellShareStatus,
   TunnelStatus,
 } from "../shared/types";
+import type { NativeBoardKey } from "../shared/native-board";
 import {
   CODE_SHAPE,
   normalizeOrigin,
@@ -103,6 +104,7 @@ import type { QuickTunnel } from "./tunnel";
 import type { Updater } from "./updater";
 import type { ShellWindow } from "./window";
 import { NativeBoard, bindNativeBoardWindow, readNativeRegistration } from "./native-board";
+import { GuestNativeBoardAccess, type GuestBoardSession } from "./native-guest-board";
 
 
 export interface ShellContext {
@@ -272,25 +274,103 @@ export function registerIpc(ctx: ShellContext): ShellIpc {
   }
   const parent = win.dialogParent();
   const handle = parent?.getNativeWindowHandle();
+  const guestAccess = new GuestNativeBoardAccess(nativeRegistration?.guest ?? null, (session) => store.bindSession(session));
+  const frameKey = (sender: number, frame: NonNullable<IpcMainInvokeEvent["senderFrame"]>): string =>
+    `${sender}:${frame.processId}:${frame.routingId}`;
+  const nativeFrame = (event: Pick<IpcMainInvokeEvent, "sender" | "senderFrame">): string | null =>
+    win.isMainSender(event.sender) && !win.viewOrigin() && event.senderFrame && win.isShellPage(event)
+      ? frameKey(event.sender.id, event.senderFrame) : null;
+  let guestWatch: { id: string; stop: () => void } | undefined;
+  const stopGuestWatch = (): void => {
+    guestWatch?.stop();
+    guestWatch = undefined;
+  };
+  const emitNative = (owner: number, id: string, packet: unknown): void => {
+    if (parent && !parent.isDestroyed() && parent.webContents.id === owner) parent.webContents.send("native-board:message", { id, packet });
+  };
   const nativeBoard = new NativeBoard(nativeRegistration, {
     node: process.execPath,
     parentWindow: handle ? (handle.length === 8 ? handle.readBigUInt64LE().toString() : handle.readUInt32LE().toString()) : "0",
-    emit(owner, id, packet) {
-      if (parent && !parent.isDestroyed() && parent.webContents.id === owner) parent.webContents.send("native-board:message", { id, packet });
+    emit: emitNative,
+    stopped(id) {
+      if (guestWatch?.id === id) stopGuestWatch();
     },
     reload(owner) {
       if (parent && !parent.isDestroyed() && parent.webContents.id === owner && mountedHosts.get(owner) === LOCAL_SERVER_ID) parent.webContents.reload();
     },
   });
-  if (nativeRegistration && parent) bindNativeBoardWindow(parent, nativeBoard);
-  const nativeOwner = (event: IpcMainInvokeEvent): number => {
-    if (!win.isMainSender(event.sender) || mountedHosts.get(event.sender.id) !== LOCAL_SERVER_ID) throw new Error("Refused.");
+  const closeNativeBoard = (): Promise<void> => {
+    stopGuestWatch();
+    return nativeBoard.dispose();
+  };
+  const clearNativeMount = (): Promise<void> => {
+    if (parent && !parent.isDestroyed()) mountedHosts.delete(parent.webContents.id);
+    guestAccess.clear();
+    return closeNativeBoard();
+  };
+  if (nativeRegistration && parent) bindNativeBoardWindow(parent, {
+    refreshLayout: () => nativeBoard.refreshLayout(),
+    dispose: clearNativeMount,
+  });
+  const nativeOwner = (event: IpcMainInvokeEvent, checkSession = true): number => {
+    const frame = nativeFrame(event);
+    if (!frame) throw new Error("Refused.");
+    // Send and layout require a live session (also checked in NativeBoard).
+    // Close lets the still-attached owning frame end its child after local expiry.
+    const guest = checkSession ? guestAccess.current(frame) : guestAccess.attached(frame);
+    if (mountedHosts.get(event.sender.id) !== LOCAL_SERVER_ID && !guest) throw new Error("Refused.");
     return event.sender.id;
   };
-  shellIpc.handle("native-board:open", (event, key) => nativeBoard.open(nativeOwner(event), key));
+  const verifyGuest = async (guest: GuestBoardSession, stillMounted: () => boolean): Promise<boolean> => {
+    try {
+      // The stored world id helps detect a changed host. Authenticate the
+      // exact HTTPS endpoint before sending a token, with no redirect.
+      const probe = await probeServer(guest.origin, "error");
+      if (probe.instanceId !== guest.instanceId || !stillMounted()) return false;
+      const account = await whoAmI(guest.origin, guest.token, "error");
+      return account.username === guest.username && stillMounted();
+    } catch { return false; }
+  };
+  const watchGuest = (owner: number, id: string, guest: GuestBoardSession, stillMounted: () => boolean, stillAttached: () => boolean): void => {
+    stopGuestWatch();
+    const schedule = (): NodeJS.Timeout => setTimeout(async () => {
+      const valid = stillMounted() && (await verifyGuest(guest, stillMounted));
+      if (guestWatch?.id !== id) return;
+      if (valid) { timer = schedule(); return; }
+      if (stillAttached()) emitNative(owner, id, { odm: 1, type: "error", message: "The native board could not verify your server session. Returning to the Board." });
+      guestAccess.clear();
+      void closeNativeBoard().catch(() => {});
+    }, 30_000).unref();
+    let timer = schedule();
+    guestWatch = { id, stop: () => clearTimeout(timer) };
+  };
+  shellIpc.handle("native-board:open", async (event, key: NativeBoardKey) => {
+    const frame = nativeFrame(event);
+    if (!frame) throw new Error("Refused.");
+    const owner = event.sender.id;
+    if (mountedHosts.get(owner) === LOCAL_SERVER_ID) return nativeBoard.open(owner, key);
+    const guest = guestAccess.current(frame);
+    if (!guest || !nativeRegistration?.guest || key?.addonId !== nativeRegistration.addonId
+      || key.viewId !== nativeRegistration.viewId || key.addonVersion !== nativeRegistration.guest.addonVersion) return null;
+    const stillAttached = (): boolean => guestAccess.attached(frame) === guest && nativeFrame(event) === frame;
+    const stillMounted = (): boolean => stillAttached() && guestAccess.current(frame) === guest;
+    if (!(await verifyGuest(guest, stillMounted))) return null;
+    const opened = await nativeBoard.open(owner, key, { attached: stillAttached, authorized: stillMounted });
+    if (!opened) return null;
+    if (!stillMounted()) {
+      await nativeBoard.close(owner, opened.id);
+      return null;
+    }
+    watchGuest(owner, opened.id, guest, stillMounted, stillAttached);
+    return opened;
+  });
   shellIpc.handle("native-board:send", (event, id, packet) => nativeBoard.send(nativeOwner(event), id, packet));
   shellIpc.handle("native-board:layout", (event, id, layout) => nativeBoard.layout(nativeOwner(event), id, layout));
-  shellIpc.handle("native-board:close", (event, id) => nativeBoard.close(nativeOwner(event), id));
+  shellIpc.handle("native-board:close", async (event, id) => {
+    const owner = nativeOwner(event, false);
+    await nativeBoard.close(owner, id);
+    if (guestWatch?.id === id) stopGuestWatch();
+  });
   // Discord's Rich Presence (src/main/discord-presence.ts), on unless the
   // player turned it off in Settings. A table is open when a world's pages
   // fill the window or the shell draws a game screen itself.
@@ -307,6 +387,7 @@ export function registerIpc(ctx: ShellContext): ShellIpc {
   const tableChanged = (): void => presence.setAtTable(worldView || nativeTable);
   win.onWorldView((open) => {
     worldView = open;
+    if (open) void clearNativeMount().catch(() => {});
     tableChanged();
   });
   presence.setEnabled(store.discordPresence());
@@ -316,13 +397,15 @@ export function registerIpc(ctx: ShellContext): ShellIpc {
     store.setDiscordPresence(next);
     presence.setEnabled(next);
   });
-  shellIpc.on("game:mounted", (event, hostId: unknown) => {
-    mountedHosts.set(event.sender.id, str(hostId, 64));
+  shellIpc.on("game:mounted", (event, hostId: unknown, guestGrant: unknown) => {
+    const id = str(hostId, 64);
+    mountedHosts.set(event.sender.id, id);
     if (win.isMainSender(event.sender)) {
-      nativeTable = str(hostId, 64) !== "";
+      guestAccess.mount(nativeFrame(event) ?? "", id, guestGrant);
+      void closeNativeBoard().catch(() => {});
+      nativeTable = id !== "";
       tableChanged();
     }
-    if (win.isMainSender(event.sender) && hostId !== LOCAL_SERVER_ID) void nativeBoard.dispose().catch(() => {});
   });
   // An offer only this player may answer (src/main/offer-notices.ts). Only
   // the main window's screens are heard: the table screen streams the same
@@ -884,8 +967,10 @@ export function registerIpc(ctx: ShellContext): ShellIpc {
     }
   });
 
-  shellIpc.handle("servers:prepare-native", async (_event, id: unknown, joinCode: unknown) => {
+  shellIpc.handle("servers:prepare-native", async (event, id: unknown, joinCode: unknown) => {
     const serverId = str(id, 64);
+    const frame = nativeRegistration?.guest ? nativeFrame(event) : null;
+    const revision = frame ? guestAccess.beginPreparation() : null;
     const prepared = await prepareRemote(serverId);
     if (!prepared.ok) {
       return { ...prepared, origin: store.get(serverId)?.origin ?? "" };
@@ -894,10 +979,19 @@ export function registerIpc(ctx: ShellContext): ShellIpc {
     const code = joinCodeOf(joinCode);
     if (code) store.rememberJoinCode(serverId, code);
     store.setInstanceId(serverId, prepared.probe.instanceId);
+    const nativeBoardMount = frame && revision !== null && nativeFrame(event) === frame
+      ? guestAccess.prepare(revision, frame, {
+        hostId: serverId,
+        origin: prepared.entry.origin,
+        instanceId: prepared.probe.instanceId,
+        username: prepared.entry.username,
+        token: prepared.token,
+      }) : undefined;
     return {
       ok: true,
       session: { origin: prepared.entry.origin, token: prepared.token },
       version: prepared.probe.version,
+      ...(nativeBoardMount ? { nativeBoardMount } : {}),
     };
   });
   shellIpc.handle("servers:connect", (_event, id: unknown, joinCode: unknown, path: unknown) =>
@@ -1708,5 +1802,5 @@ export function registerIpc(ctx: ShellContext): ShellIpc {
     }
   });
 
-  return { handleJoinLink, shutdownShare, shutdownNative: () => nativeBoard.dispose() };
+  return { handleJoinLink, shutdownShare, shutdownNative: clearNativeMount };
 }

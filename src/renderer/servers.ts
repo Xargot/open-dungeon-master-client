@@ -137,6 +137,7 @@ export async function connectServer(
         landingPath(state.joinIntent?.code ?? "", path),
         prepared.version,
         prepared.session,
+        prepared.nativeBoardMount,
       ).catch(() => false);
       if (native) {
         btn.disabled = false;
